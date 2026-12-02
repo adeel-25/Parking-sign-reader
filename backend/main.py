@@ -10,6 +10,8 @@ from google import genai
 from paddleocr import PaddleOCR
 from ultralytics import YOLO
 
+from backend.sign_time import get_sign_status, parse_current_time
+
 app = FastAPI(title="ParkScan API")
 
 # Project paths
@@ -33,7 +35,7 @@ model = YOLO(str(OCR_FOLDER / "parking_sign_v9_best.pt"))
 
 ocr = PaddleOCR(
     lang="en",
-    enable_mkldnn=True,
+    enable_mkldnn=False,
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
@@ -50,7 +52,8 @@ def home():
 @app.post("/analyze")
 async def analyze_parking_sign(
     file: UploadFile = File(...),
-    language: str = Form("en")
+    language: str = Form("en"),
+    current_time: str = Form("")
 ):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Please upload an image.")
@@ -123,8 +126,12 @@ async def analyze_parking_sign(
         panels.sort(key=lambda item: item["box"][1])
 
         all_signs = []
+        prompt_signs = []
         sign_number = 0
         ocr_time = 0.0
+
+        current_time = current_time.strip()[:100]
+        now = parse_current_time(current_time) if current_time else None
 
         for panel in panels:
 
@@ -209,6 +216,15 @@ async def analyze_parking_sign(
 
             all_signs.append(sign_info)
 
+            # Calculated status for Gemini only (not shown as OCR text)
+            if current_time:
+                status = get_sign_status(sign_text, now, matching_symbols)
+                prompt_signs.append(
+                    sign_info + f"\nStatus right now (calculated): {status}"
+                )
+            else:
+                prompt_signs.append(sign_info)
+
         # Keep the existing response structure
         if not panels or not all_signs:
             return {
@@ -220,6 +236,23 @@ async def analyze_parking_sign(
             }
 
         ocr_text = "\n\n".join(all_signs)
+        prompt_sign_text = "\n\n".join(prompt_signs)
+
+        time_section = ""
+        if current_time:
+            time_section = f"""
+Current local date and time for the user: {current_time}
+
+Each sign above includes a "Status right now (calculated)" line.
+It was calculated by code from the sign text and the current time
+and is always correct.
+
+For each sign, after explaining it, add a line that starts with
+"Right now: " followed by that sign's calculated status, copied
+exactly and completely. Do not shorten it, reword it, add to it,
+or change any days or times. If responding in Spanish, translate
+it accurately without changing its meaning.
+"""
 
         # Gemini prompt with language support,
         # arrow directions, and symbol interpretation
@@ -240,7 +273,7 @@ The information includes:
 
 Detected parking sign information:
 
-{ocr_text}
+{prompt_sign_text}
 
 Explain each sign separately in simple language for the user.
 
@@ -261,6 +294,7 @@ Symbol meanings:
 A detected symbol does not establish exact restrictions,
 days, or times by itself.
 
+{time_section}
 Important rules:
 - Keep the answer short.
 - Use plain text only without Markdown symbols.

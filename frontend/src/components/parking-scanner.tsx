@@ -192,6 +192,21 @@ export default function ParkingScanner({
 
       // Send the language to the FastAPI backend.
       formData.append('language', language);
+      const now = new Date();
+      const datePart = now.toLocaleDateString('en-US', {
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+      });
+      const timePart = now.toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      const time24 = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const currentTime = `${datePart}, ${timePart} (${time24} in 24-hour time)`;
+      formData.append('current_time', currentTime);
+      console.log('Current time sent:', currentTime);
 
       console.log('Selected analysis language:', language);
 
