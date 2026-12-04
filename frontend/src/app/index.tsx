@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from 'react';
 import ParkingScanner from '@/components/parking-scanner';
 import { Ionicons } from '@expo/vector-icons';
@@ -6,6 +5,11 @@ import ScanHistoryScreen from '@/components/scan-history-screen';
 import SettingsScreen from '@/components/settings-screen';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { translations, type LanguageCode } from '@/i18n/translations';
+import { API_BASE_URL } from '@/config/api';
+import {
+  loadCachedCampusDirectory,
+  refreshCampusDirectory,
+} from '@/storage/campus-directory';
 import {
   Alert,
   Pressable,
@@ -45,6 +49,20 @@ export default function HomeScreen() {
 
     loadLanguage();
   }, [showSettings]);
+
+  useEffect(() => {
+    async function preloadCampusDirectory() {
+      await loadCachedCampusDirectory();
+
+      try {
+        await refreshCampusDirectory(API_BASE_URL);
+      } catch (error) {
+        console.log('Campus directory refresh failed:', error);
+      }
+    }
+
+    void preloadCampusDirectory();
+  }, []);
 
   function comingSoon(feature: string) {
     Alert.alert(

@@ -9,6 +9,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from google import genai
 from paddleocr import PaddleOCR
 from ultralytics import YOLO
+from backend.campus_directory import search_campus_directory
 
 from backend.sign_time import get_sign_status, parse_current_time
 
@@ -48,6 +49,16 @@ ARROW_CLASSES = ["arrow_left", "arrow_right", "arrow_both"]
 def home():
     return {"message": "ParkScan backend is running"}
 
+@app.get("/campus-directory/search")
+def campus_directory_search(query: str = ""):
+    results = search_campus_directory(query)
+
+    return {
+        "success": True,
+        "query": query,
+        "count": len(results),
+        "results": results,
+    }
 
 @app.post("/analyze")
 async def analyze_parking_sign(
