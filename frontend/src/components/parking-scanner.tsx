@@ -1,7 +1,7 @@
-
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { saveScan } from '@/storage/scan-history';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { API_BASE_URL } from '@/config/api';
 import {
   ActivityIndicator,
   Alert,
@@ -12,6 +12,7 @@ import {
   StatusBar,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -21,12 +22,21 @@ import * as ImageManipulator from 'expo-image-manipulator';
 import { fetch as expoFetch } from 'expo/fetch';
 import Markdown from 'react-native-markdown-display';
 import { translations, type LanguageCode } from '@/i18n/translations';
-
-const API_BASE_URL = 'http://172.20.10.2:8000';
+import {
+  getCachedCampusDirectory,
+  loadCachedCampusDirectory,
+  refreshCampusDirectory,
+} from '@/storage/campus-directory';
 
 type ParkingScannerProps = {
   onBack: () => void;
   mode?: 'parking' | 'campus';
+};
+
+type CampusDirectoryResult = {
+  department: string;
+  room: string;
+  building: string;
 };
 
 type AnalysisResult = {
@@ -49,6 +59,14 @@ export default function ParkingScanner({
   const [error, setError] = useState<string | null>(null);
   const [language, setLanguage] = useState<LanguageCode>('en');
   const t = translations[language];
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<CampusDirectoryResult[]>(
+    () => mode === 'campus' ? getCachedCampusDirectory() ?? [] : []
+  );
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+  const searchRequestId = useRef(0);
 
   useEffect(() => {
     async function loadLanguage() {
@@ -62,6 +80,62 @@ export default function ParkingScanner({
 
     loadLanguage();
   }, []);
+
+  async function searchCampusDirectory() {
+    const query = searchQuery.trim().toLowerCase();
+    const requestId = ++searchRequestId.current;
+
+    setSearchError(null);
+    setHasSearched(true);
+
+    try {
+      let entries = getCachedCampusDirectory();
+
+      if (entries === null) {
+        setSearchLoading(true);
+        entries = await loadCachedCampusDirectory();
+      }
+
+      if (entries === null) {
+        entries = await refreshCampusDirectory(API_BASE_URL);
+      }
+
+      if (requestId !== searchRequestId.current) return;
+
+      const results = entries.filter(
+        (entry) =>
+          entry.department.toLowerCase().includes(query) ||
+          entry.room.toLowerCase().includes(query) ||
+          entry.building.toLowerCase().includes(query)
+      );
+
+      setSearchResults(results);
+    } catch (err) {
+      if (requestId !== searchRequestId.current) return;
+
+      console.error('Campus directory search error:', err);
+
+      setSearchError(
+        language === 'es'
+          ? 'No se pudo realizar la búsqueda. Inténtalo de nuevo.'
+          : 'Unable to search the campus directory. Please try again.'
+      );
+    } finally {
+      if (requestId === searchRequestId.current) {
+        setSearchLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (mode !== 'campus') return;
+
+    void searchCampusDirectory();
+
+    return () => {
+      searchRequestId.current += 1;
+    };
+  }, [searchQuery, mode, language]);
 
   async function selectPhoto(uri: string) {
     try {
@@ -312,217 +386,289 @@ export default function ParkingScanner({
         <Text style={styles.label}>PARKSCAN</Text>
 
         <Text style={styles.title}>
-          {mode === 'campus' ? t.campusScanner : t.parkingScanner}
+          {mode === 'campus'
+            ? language === 'es'
+              ? 'Directorio del campus'
+              : 'Campus Directory'
+            : t.parkingScanner}
         </Text>
 
         <Text style={styles.subtitle}>
           {mode === 'campus'
-            ? t.campusSubtitle
+            ? language === 'es'
+              ? 'Encuentra departamentos de Brooklyn College por nombre, número de sala o edificio.'
+              : 'Find Brooklyn College departments by name, room number, or building.'
             : t.parkingSubtitle}
         </Text>
 
-        {!photo ? (
-          <View style={styles.emptyCard}>
-            <Text style={styles.cameraIcon}>📷</Text>
-
-            <Text style={styles.emptyTitle}>
-              {t.readyToScan}
-            </Text>
-
-            <Text style={styles.subtitle}>
-              {t.photoPrompt}
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.reviewSection}>
-            <Text style={styles.sectionTitle}>
-              {t.imageReview}
-            </Text>
-
-            <View style={styles.photoCard}>
-              <Pressable
-                onPress={() => setPreviewPhoto(photo)}
-              >
-                <Image
-                  source={{ uri: photo }}
-                  style={styles.photo}
-                  resizeMode="contain"
-                />
-
-                <Text style={styles.previewHint}>
-                  {t.tapToEnlarge}
-                </Text>
-              </Pressable>
-
-              {!loading && (
-                <Pressable
-                  style={styles.removeButton}
-                  onPress={removePhoto}
-                >
-                  <Text style={styles.removeText}>
-                    ✕ {t.removePhoto}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-          </View>
-        )}
-
-        {!photo && (
-          <>
-            <Pressable
-              style={styles.primaryButton}
-              onPress={takePhoto}
-            >
-              <Text style={styles.primaryButtonText}>
-                📷 {t.takePhoto}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              style={styles.secondaryButton}
-              onPress={uploadPhoto}
-            >
-              <Text style={styles.secondaryButtonText}>
-                🖼️ {t.uploadGallery}
-              </Text>
-            </Pressable>
-          </>
-        )}
-
-        {photo && !loading && (
-          <Pressable
-            style={styles.analyzeButton}
-            onPress={analyzePhoto}
-          >
-            <Text style={styles.primaryButtonText}>
-              {analysis
-                ? `${t.analyzeAgain} ↻`
-                : mode === 'campus'
-                  ? `${t.analyzeCampus} →`
-                  : `${t.analyzeParking} →`}
-            </Text>
-          </Pressable>
-        )}
-
-        {loading && (
-          <View style={styles.loadingCard}>
-            <ActivityIndicator
-              size="large"
-              color="#40D8FF"
+        {mode === 'campus' && (
+          <View style={[styles.directoryCard, { marginTop: 12 }]}>
+            <TextInput
+              style={styles.directoryInput}
+              placeholder={
+                language === 'es'
+                  ? 'Buscar en el campus...'
+                  : 'Search campus directory...'
+              }
+              placeholderTextColor="#94A3B8"
+              value={searchQuery}
+              onChangeText={(value) => {
+                searchRequestId.current += 1;
+                setSearchQuery(value);
+                setSearchResults([]);
+                setSearchError(null);
+                setHasSearched(false);
+                setSearchLoading(false);
+              }}
+              returnKeyType="search"
+              onSubmitEditing={searchCampusDirectory}
+              autoCorrect={false}
             />
 
-            <Text style={styles.loadingTitle}>
-              {mode === 'campus'
-                ? t.analyzingCampus
-                : t.analyzingParking}
-            </Text>
+            {searchLoading && (
+              <ActivityIndicator size="small" color="#40D8FF" />
+            )}
 
-            <Text style={styles.subtitle}>
-              {mode === 'campus'
-                ? t.readingCampus
-                : t.readingParking}
-            </Text>
-          </View>
-        )}
-
-        {error && (
-          <View style={styles.errorCard}>
-            <Text style={styles.errorTitle}>
-              {t.analysisFailed}
-            </Text>
-
-            <Text style={styles.errorText}>
-              {error}
-            </Text>
-
-            <Text style={styles.errorHint}>
-              {t.errorHint}
-            </Text>
-          </View>
-        )}
-
-        {analysis && (
-          <View style={styles.resultsSection}>
-            <Text style={styles.sectionTitle}>
-              {t.analysisResults}
-            </Text>
-
-            <View style={styles.resultCard}>
-              <Text style={styles.resultLabel}>
-                {t.detectedSigns}
+            {searchError && (
+              <Text style={styles.directoryError}>
+                {searchError}
               </Text>
+            )}
 
-              <Text style={styles.signCount}>
-                {analysis.sign_count}
-              </Text>
-            </View>
+            {hasSearched &&
+              !searchLoading &&
+              !searchError &&
+              searchResults.length === 0 && (
+                <Text style={styles.subtitle}>
+                  {language === 'es'
+                    ? 'No se encontraron resultados.'
+                    : 'No matching results found.'}
+                </Text>
+              )}
 
-            <View style={styles.resultCard}>
-              <Text style={styles.resultLabel}>
-                {t.aiExplanation}
-              </Text>
-
-              <Markdown
-                style={{
-                  body: {
-                    color: '#FFFFFF',
-                    fontSize: 16,
-                    lineHeight: 26,
-                  },
-                  heading1: {
-                    color: '#FFFFFF',
-                    fontSize: 22,
-                    fontWeight: 'bold',
-                  },
-                  heading2: {
-                    color: '#FFFFFF',
-                    fontSize: 19,
-                    fontWeight: 'bold',
-                  },
-                  strong: {
-                    fontWeight: 'bold',
-                  },
-                  bullet_list: {
-                    marginVertical: 6,
-                  },
-                  paragraph: {
-                    marginVertical: 8,
-                  },
-                }}
+            {searchResults.map((item, index) => (
+              <View
+                key={`${item.department}-${item.room}-${item.building}-${index}`}
+                style={styles.directoryResult}
               >
-                {analysis.explanation || t.noExplanation}
-              </Markdown>
-            </View>
+                <Text style={styles.directoryDepartment}>
+                  {item.department}
+                </Text>
 
-            <View style={styles.resultCard}>
-              <Text style={styles.resultLabel}>
-                {t.extractedText}
-              </Text>
+                <Text style={styles.directoryDetail}>
+                  {language === 'es' ? 'Sala: ' : 'Room: '}
+                  {item.room}
+                </Text>
 
-              <Text style={styles.ocrText}>
-                {analysis.ocr_text}
-              </Text>
-            </View>
-
-            <View style={styles.warningCard}>
-              <Text style={styles.warningText}>
-                ⚠️{' '}
-                {language === 'es'
-                  ? 'Las explicaciones de IA son solo orientativas. Verifica siempre las señales físicas de estacionamiento.'
-                  : analysis.warning || t.checkPhysicalSigns}
-              </Text>
-
-              <Text style={styles.warningText}>
-                {t.arrowWarning}
-              </Text>
-            </View>
+                <Text style={styles.directoryDetail}>
+                  {language === 'es' ? 'Edificio: ' : 'Building: '}
+                  {item.building}
+                </Text>
+              </View>
+            ))}
           </View>
+        )}
+
+        {mode === 'parking' && (
+          <>
+            {!photo ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.cameraIcon}>📷</Text>
+
+                <Text style={styles.emptyTitle}>
+                  {t.readyToScan}
+                </Text>
+
+                <Text style={styles.subtitle}>
+                  {t.photoPrompt}
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.reviewSection}>
+                <Text style={styles.sectionTitle}>
+                  {t.imageReview}
+                </Text>
+
+                <View style={styles.photoCard}>
+                  <Pressable
+                    onPress={() => setPreviewPhoto(photo)}
+                  >
+                    <Image
+                      source={{ uri: photo }}
+                      style={styles.photo}
+                      resizeMode="contain"
+                    />
+
+                    <Text style={styles.previewHint}>
+                      {t.tapToEnlarge}
+                    </Text>
+                  </Pressable>
+
+                  {!loading && (
+                    <Pressable
+                      style={styles.removeButton}
+                      onPress={removePhoto}
+                    >
+                      <Text style={styles.removeText}>
+                        ✕ {t.removePhoto}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            )}
+
+            {!photo && (
+              <>
+                <Pressable
+                  style={styles.primaryButton}
+                  onPress={takePhoto}
+                >
+                  <Text style={styles.primaryButtonText}>
+                    📷 {t.takePhoto}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.secondaryButton}
+                  onPress={uploadPhoto}
+                >
+                  <Text style={styles.secondaryButtonText}>
+                    🖼️ {t.uploadGallery}
+                  </Text>
+                </Pressable>
+              </>
+            )}
+
+            {photo && !loading && (
+              <Pressable
+                style={styles.analyzeButton}
+                onPress={analyzePhoto}
+              >
+                <Text style={styles.primaryButtonText}>
+                  {analysis
+                    ? `${t.analyzeAgain} ↻`
+                    : `${t.analyzeParking} →`}
+                </Text>
+              </Pressable>
+            )}
+
+            {loading && (
+              <View style={styles.loadingCard}>
+                <ActivityIndicator
+                  size="large"
+                  color="#40D8FF"
+                />
+
+                <Text style={styles.loadingTitle}>
+                  {t.analyzingParking}
+                </Text>
+
+                <Text style={styles.subtitle}>
+                  {t.readingParking}
+                </Text>
+              </View>
+            )}
+
+            {error && (
+              <View style={styles.errorCard}>
+                <Text style={styles.errorTitle}>
+                  {t.analysisFailed}
+                </Text>
+
+                <Text style={styles.errorText}>
+                  {error}
+                </Text>
+
+                <Text style={styles.errorHint}>
+                  {t.errorHint}
+                </Text>
+              </View>
+            )}
+
+            {analysis && (
+              <View style={styles.resultsSection}>
+                <Text style={styles.sectionTitle}>
+                  {t.analysisResults}
+                </Text>
+
+                <View style={styles.resultCard}>
+                  <Text style={styles.resultLabel}>
+                    {t.detectedSigns}
+                  </Text>
+
+                  <Text style={styles.signCount}>
+                    {analysis.sign_count}
+                  </Text>
+                </View>
+
+                <View style={styles.resultCard}>
+                  <Text style={styles.resultLabel}>
+                    {t.aiExplanation}
+                  </Text>
+
+                  <Markdown
+                    style={{
+                      body: {
+                        color: '#FFFFFF',
+                        fontSize: 16,
+                        lineHeight: 26,
+                      },
+                      heading1: {
+                        color: '#FFFFFF',
+                        fontSize: 22,
+                        fontWeight: 'bold',
+                      },
+                      heading2: {
+                        color: '#FFFFFF',
+                        fontSize: 19,
+                        fontWeight: 'bold',
+                      },
+                      strong: {
+                        fontWeight: 'bold',
+                      },
+                      bullet_list: {
+                        marginVertical: 6,
+                      },
+                      paragraph: {
+                        marginVertical: 8,
+                      },
+                    }}
+                  >
+                    {analysis.explanation || t.noExplanation}
+                  </Markdown>
+                </View>
+
+                <View style={styles.resultCard}>
+                  <Text style={styles.resultLabel}>
+                    {t.extractedText}
+                  </Text>
+
+                  <Text style={styles.ocrText}>
+                    {analysis.ocr_text}
+                  </Text>
+                </View>
+
+                <View style={styles.warningCard}>
+                  <Text style={styles.warningText}>
+                    ⚠️{' '}
+                    {language === 'es'
+                      ? 'Las explicaciones de IA son solo orientativas. Verifica siempre las señales físicas de estacionamiento.'
+                      : analysis.warning || t.checkPhysicalSigns}
+                  </Text>
+
+                  <Text style={styles.warningText}>
+                    {t.arrowWarning}
+                  </Text>
+                </View>
+              </View>
+            )}
+          </>
         )}
       </ScrollView>
 
       <Modal
-        visible={previewPhoto !== null}
+        visible={mode === 'parking' && previewPhoto !== null}
         transparent
         animationType="fade"
         onRequestClose={() => setPreviewPhoto(null)}
@@ -551,6 +697,54 @@ export default function ParkingScanner({
 }
 
 const styles = StyleSheet.create({
+  directoryCard: {
+    backgroundColor: '#151F30',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#334155',
+    padding: 16,
+    marginBottom: 20,
+    gap: 12,
+  },
+
+  directoryInput: {
+    backgroundColor: '#0B1120',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    color: '#FFFFFF',
+    fontSize: 16,
+  },
+
+  directoryResult: {
+    backgroundColor: '#0B1120',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 12,
+    padding: 14,
+    gap: 6,
+  },
+
+  directoryDepartment: {
+    color: '#40D8FF',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+
+  directoryDetail: {
+    color: '#E2E8F0',
+    fontSize: 14,
+    lineHeight: 21,
+  },
+
+  directoryError: {
+    color: '#F87171',
+    fontSize: 14,
+    lineHeight: 21,
+  },
+
   container: {
     flex: 1,
     backgroundColor: '#07182B',
