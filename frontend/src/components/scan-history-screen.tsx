@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import Markdown from 'react-native-markdown-display';
 import {
+    clearScanHistory,
     deleteScan,
     getScanHistory,
     type SavedScan,
@@ -82,6 +83,38 @@ export default function ScanHistoryScreen({ onBack }: Props) {
                             await loadHistory();
                         } catch {
                             Alert.alert(t.error, t.deleteScanError);
+                        }
+                    },
+                },
+            ]
+        );
+    }
+
+    function confirmDeleteAll() {
+        Alert.alert(
+            language === 'es'
+                ? 'Eliminar todo el historial'
+                : 'Delete All History',
+            language === 'es'
+                ? '¿Estás seguro de que deseas eliminar todos los escaneos guardados? Esta acción no se puede deshacer.'
+                : 'Are you sure you want to delete all saved scans? This action cannot be undone.',
+            [
+                { text: t.cancel, style: 'cancel' },
+                {
+                    text: t.delete,
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            await clearScanHistory();
+                            setSelected(null);
+                            await loadHistory();
+                        } catch {
+                            Alert.alert(
+                                t.error,
+                                language === 'es'
+                                    ? 'No se pudo eliminar el historial.'
+                                    : 'Unable to delete scan history.'
+                            );
                         }
                     },
                 },
@@ -171,6 +204,19 @@ export default function ScanHistoryScreen({ onBack }: Props) {
                             {t.historySubtitle}
                         </Text>
 
+                        {!loading && !error && history.length > 0 && (
+                            <Pressable
+                                style={styles.deleteButton}
+                                onPress={confirmDeleteAll}
+                            >
+                                <Text style={styles.deleteText}>
+                                    {language === 'es'
+                                        ? 'Eliminar todo el historial'
+                                        : 'Delete All History'}
+                                </Text>
+                            </Pressable>
+                        )}
+
                         {loading ? (
                             <ActivityIndicator
                                 size="large"
@@ -230,6 +276,25 @@ export default function ScanHistoryScreen({ onBack }: Props) {
                                                 {scan.ocrText || scan.explanation}
                                             </Text>
                                         </View>
+
+                                        <Pressable
+                                            onPress={(event) => {
+                                                event.stopPropagation();
+                                                confirmDelete(scan);
+                                            }}
+                                            hitSlop={8}
+                                            accessibilityRole="button"
+                                            accessibilityLabel={
+                                                language === 'es' ? 'Eliminar escaneo' : 'Delete scan'
+                                            }
+                                            style={{ padding: 8 }}
+                                        >
+                                            <Ionicons
+                                                name="trash-outline"
+                                                size={22}
+                                                color="#EF4444"
+                                            />
+                                        </Pressable>
 
                                         <Ionicons
                                             name="chevron-forward"
