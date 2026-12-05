@@ -7,6 +7,7 @@ import {
   Alert,
   Image,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StatusBar,
@@ -22,6 +23,12 @@ import * as ImageManipulator from 'expo-image-manipulator';
 import { fetch as expoFetch } from 'expo/fetch';
 import Markdown from 'react-native-markdown-display';
 import { translations, type LanguageCode } from '@/i18n/translations';
+
+// Photos are shrunk to this size before upload (faster upload and scan).
+const MAX_PHOTO_SIDE = 2000;
+
+// Give up after this long (the cloud server may need time to start up).
+const REQUEST_TIMEOUT_MS = 90000;
 import {
   getCachedCampusDirectory,
   loadCachedCampusDirectory,
@@ -137,13 +144,23 @@ export default function ParkingScanner({
     };
   }, [searchQuery, mode, language]);
 
-  async function selectPhoto(uri: string) {
+  async function selectPhoto(uri: string, width?: number, height?: number) {
     try {
+      // Shrink large photos so the longest side is at most MAX_PHOTO_SIDE.
+      const resize: ImageManipulator.Action[] = [];
+      if (width && height && Math.max(width, height) > MAX_PHOTO_SIDE) {
+        resize.push({
+          resize: width >= height
+            ? { width: MAX_PHOTO_SIDE }
+            : { height: MAX_PHOTO_SIDE },
+        });
+      }
+
       // Convert camera/gallery images to JPEG.
       const convertedImage =
         await ImageManipulator.manipulateAsync(
           uri,
-          [],
+          resize,
           {
             compress: 0.9,
             format: ImageManipulator.SaveFormat.JPEG,
@@ -185,7 +202,8 @@ export default function ParkingScanner({
       });
 
       if (!result.canceled && result.assets.length > 0) {
-        await selectPhoto(result.assets[0].uri);
+        const asset = result.assets[0];
+        await selectPhoto(asset.uri, asset.width, asset.height);
       }
     } catch (err) {
       console.log('Camera error:', err);
@@ -212,7 +230,7 @@ export default function ParkingScanner({
         console.log('Selected image:', asset.fileName);
         console.log('Original MIME:', asset.mimeType);
 
-        await selectPhoto(asset.uri);
+        await selectPhoto(asset.uri, asset.width, asset.height);
       }
     } catch (err) {
       console.log('Gallery error:', err);
@@ -240,25 +258,37 @@ export default function ParkingScanner({
     setAnalysis(null);
 
     try {
-      const imageFile = new ExpoFile(photo);
-
-      console.log('----- IMAGE UPLOAD DEBUG -----');
-      console.log('Photo URI:', photo);
-      console.log('File name:', imageFile.name);
-      console.log('File type:', imageFile.type);
-      console.log('File size:', imageFile.size);
-      console.log('File exists:', imageFile.exists);
-      console.log('API URL:', `${API_BASE_URL}${mode === 'campus' ? '/analyze-campus' : '/analyze'}`);
-      console.log('------------------------------');
-
-      if (!imageFile.exists || imageFile.size === 0) {
-        throw new Error(
-          t.missingImage
-        );
-      }
-
       const formData = new FormData();
-      formData.append('file', imageFile);
+
+      if (Platform.OS === 'web') {
+        // On web, the photo is a browser URL, so read it as a Blob.
+        const imageBlob = await (await fetch(photo)).blob();
+
+        if (imageBlob.size === 0) {
+          throw new Error(t.missingImage);
+        }
+
+        formData.append('file', imageBlob, 'photo.jpg');
+      } else {
+        const imageFile = new ExpoFile(photo);
+
+        console.log('----- IMAGE UPLOAD DEBUG -----');
+        console.log('Photo URI:', photo);
+        console.log('File name:', imageFile.name);
+        console.log('File type:', imageFile.type);
+        console.log('File size:', imageFile.size);
+        console.log('File exists:', imageFile.exists);
+        console.log('API URL:', `${API_BASE_URL}${mode === 'campus' ? '/analyze-campus' : '/analyze'}`);
+        console.log('------------------------------');
+
+        if (!imageFile.exists || imageFile.size === 0) {
+          throw new Error(
+            t.missingImage
+          );
+        }
+
+        formData.append('file', imageFile);
+      }
 
       // Read the user's saved language preference.
       const savedLanguage = await AsyncStorage.getItem('@parkscan/preferred-language');
@@ -290,16 +320,37 @@ export default function ParkingScanner({
       const endpoint =
         mode === 'campus' ? '/analyze-campus' : '/analyze';
 
-      const response = await expoFetch(`${API_BASE_URL}${endpoint}`, {
-        method: 'POST',
-        body: formData,
-      });
+      const url = `${API_BASE_URL}${endpoint}`;
+
+      // Stop waiting after REQUEST_TIMEOUT_MS.
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+      let response;
+      try {
+        // Browsers use the standard fetch; the phone app uses Expo fetch.
+        response =
+          Platform.OS === 'web'
+            ? await fetch(url, { method: 'POST', body: formData, signal: controller.signal })
+            : await expoFetch(url, { method: 'POST', body: formData, signal: controller.signal });
+      } catch (networkError) {
+        console.log('Network error:', networkError);
+        throw new Error(controller.signal.aborted ? t.timeoutError : t.connectionError);
+      } finally {
+        clearTimeout(timeout);
+      }
 
       console.log('Server status:', response.status);
 
-      const result: AnalysisResult & {
+      // The server normally answers in JSON; anything else is treated as a server error.
+      let result: AnalysisResult & {
         detail?: string;
-      } = await response.json();
+      };
+      try {
+        result = await response.json();
+      } catch {
+        throw new Error(t.serverError);
+      }
 
       if (!response.ok) {
         throw new Error(

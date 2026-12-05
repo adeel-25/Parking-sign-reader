@@ -1,0 +1,8 @@
+# Only the backend and the v9 model are needed to build the server
+*
+!Dockerfile
+!backend/
+!backend/**
+!ocr-testing/
+!ocr-testing/parking_sign_v9_best.pt
+backend/__pycache__/
