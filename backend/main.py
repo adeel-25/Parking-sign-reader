@@ -1,11 +1,15 @@
 import os
 import time
+from collections import defaultdict, deque
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import cv2
 import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from paddleocr import PaddleOCR
 from ultralytics import YOLO
@@ -13,7 +17,21 @@ from backend.campus_directory import search_campus_directory
 
 from backend.sign_time import get_sign_status, parse_current_time
 
-app = FastAPI(title="ParkScan API")
+# The /docs test pages are turned off so the public cannot browse the API
+app = FastAPI(
+    title="ParkScan API",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+
+# Allow the web version of the app (a different website) to call this API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
 
 # Project paths
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +62,131 @@ ocr = PaddleOCR(
 
 ARROW_CLASSES = ["arrow_left", "arrow_right", "arrow_both"]
 
+# ---------------------------------------------------------------
+# Abuse protection
+# ---------------------------------------------------------------
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024   # 10 MB per photo
+SCANS_PER_MINUTE = 10                 # per user (IP address)
+SCANS_PER_DAY = 300                   # total for this server per day
+
+GEMINI_MODEL = "gemini-3.1-flash-lite"
+GEMINI_ATTEMPTS = 3                   # retries when Gemini is busy
+
+recent_scans = defaultdict(deque)
+daily_scans = {"date": None, "count": 0}
+
+MESSAGES = {
+    "en": {
+        "too_many": "Too many scans. Please wait a minute and try again.",
+        "daily_limit": "The daily scan limit has been reached. Please try again tomorrow.",
+        "too_large": "This photo is too large. Please use a photo under 10 MB.",
+        "not_image": "Please upload an image.",
+        "empty": "The image is empty. Please choose another photo.",
+        "invalid": "This file could not be read as an image. Please choose another photo.",
+        "no_signs": (
+            "No parking sign was found in this photo. Try a closer, "
+            "straight-on photo of the sign in good light."
+        ),
+        "failed": "Something went wrong while analyzing the photo. Please try again.",
+        "ai_unavailable": (
+            "The AI explanation is temporarily unavailable because the AI "
+            "service is busy. Below are the sign text and the calculated "
+            "status. Please try again in a minute for a full explanation."
+        ),
+    },
+    "es": {
+        "too_many": "Demasiados escaneos. Espere un minuto e inténtelo de nuevo.",
+        "daily_limit": "Se alcanzó el límite diario de escaneos. Inténtelo de nuevo mañana.",
+        "too_large": "Esta foto es demasiado grande. Use una foto de menos de 10 MB.",
+        "not_image": "Por favor, suba una imagen.",
+        "empty": "La imagen está vacía. Elija otra foto.",
+        "invalid": "No se pudo leer este archivo como imagen. Elija otra foto.",
+        "no_signs": (
+            "No se encontró ninguna señal de estacionamiento en esta foto. "
+            "Intente con una foto más cercana y de frente, con buena luz."
+        ),
+        "failed": "Algo salió mal al analizar la foto. Inténtelo de nuevo.",
+        "ai_unavailable": (
+            "La explicación de la IA no está disponible temporalmente porque "
+            "el servicio de IA está ocupado. A continuación se muestran el "
+            "texto de la señal y el estado calculado. Inténtelo de nuevo en "
+            "un minuto para obtener una explicación completa."
+        ),
+    },
+}
+
+
+def message(language, key):
+    return MESSAGES["es" if language == "es" else "en"][key]
+
+
+def check_limits(request: Request, language: str):
+    """Blocks a user who scans too fast and stops all scans after the daily cap."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    user_ip = forwarded.split(",")[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
+
+    # Start a new daily count at midnight (New York time)
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    if daily_scans["date"] != today:
+        daily_scans["date"] = today
+        daily_scans["count"] = 0
+        recent_scans.clear()
+
+    now = time.time()
+    user_scans = recent_scans[user_ip]
+    while user_scans and now - user_scans[0] > 60:
+        user_scans.popleft()
+    if len(user_scans) >= SCANS_PER_MINUTE:
+        raise HTTPException(status_code=429, detail=message(language, "too_many"))
+
+    if daily_scans["count"] >= SCANS_PER_DAY:
+        raise HTTPException(status_code=429, detail=message(language, "daily_limit"))
+
+    user_scans.append(now)
+    daily_scans["count"] += 1
+
+
+async def read_image_upload(file: UploadFile, language: str):
+    """Reads the uploaded photo with a size limit and returns an OpenCV image."""
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail=message(language, "not_image"))
+
+    image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(image_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=message(language, "too_large"))
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail=message(language, "empty"))
+
+    image_array = np.frombuffer(image_bytes, dtype=np.uint8)
+    image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=400, detail=message(language, "invalid"))
+    return image
+
+
+def ask_gemini(prompt):
+    """
+    Asks Gemini and retries when it is busy (for example a 503 error).
+    Returns the explanation text, or None if Gemini is still unavailable.
+    """
+    for attempt in range(GEMINI_ATTEMPTS):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+            )
+            text = (response.text or "").strip()
+            if text:
+                return text
+            print(f"Gemini returned an empty answer (attempt {attempt + 1})")
+        except Exception as error:
+            print(f"Gemini error (attempt {attempt + 1}): {error}")
+        if attempt < GEMINI_ATTEMPTS - 1:
+            time.sleep(2 ** attempt)   # wait 1s, then 2s
+    return None
+
 
 @app.get("/")
 def home():
@@ -62,25 +205,16 @@ def campus_directory_search(query: str = ""):
 
 @app.post("/analyze")
 async def analyze_parking_sign(
+    request: Request,
     file: UploadFile = File(...),
     language: str = Form("en"),
     current_time: str = Form("")
 ):
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Please upload an image.")
+    check_limits(request, language)
 
     try:
-        # Read uploaded photo
-        image_bytes = await file.read()
-
-        if not image_bytes:
-            raise HTTPException(status_code=400, detail="Image is empty.")
-
-        image_array = np.frombuffer(image_bytes, dtype=np.uint8)
-        image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
-
-        if image is None:
-            raise HTTPException(status_code=400, detail="Invalid image file.")
+        # Read uploaded photo (with a 10 MB limit)
+        image = await read_image_upload(file, language)
 
         height, width = image.shape[:2]
 
@@ -240,7 +374,7 @@ async def analyze_parking_sign(
         if not panels or not all_signs:
             return {
                 "success": False,
-                "message": "No parking sign panels detected.",
+                "message": message(language, "no_signs"),
                 "ocr_text": "",
                 "explanation": "",
                 "sign_count": 0,
@@ -330,10 +464,7 @@ Important rules:
 """
 
         gemini_start = time.perf_counter()
-        response = client.models.generate_content(
-            model="gemini-3.1-flash-lite",
-            contents=prompt,
-        )
+        explanation = ask_gemini(prompt)
         gemini_time = time.perf_counter() - gemini_start
 
         print(
@@ -342,7 +473,14 @@ Important rules:
             f"Gemini: {gemini_time:.2f}s"
         )
 
-        explanation = (response.text or "").strip()
+        # If Gemini is still busy, show the sign text and the calculated status
+        if not explanation:
+            fallback = [message(language, "ai_unavailable")]
+            for sign_info in prompt_signs:
+                fallback.append(
+                    sign_info.replace("Status right now (calculated):", "Right now:")
+                )
+            explanation = "\n\n".join(fallback)
 
         return {
             "success": True,
@@ -361,15 +499,18 @@ Important rules:
         print(f"Analysis error: {error}")
         raise HTTPException(
             status_code=500,
-            detail="Unable to analyze the parking sign."
+            detail=message(language, "failed")
         )
 
 
 @app.post("/analyze-campus")
 async def analyze_campus_sign(
+    request: Request,
     file: UploadFile = File(...),
     language: str = Form("en")
 ):
+    check_limits(request, language)
+
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(
             status_code=400,
@@ -377,7 +518,13 @@ async def analyze_campus_sign(
         )
 
     try:
-        image_bytes = await file.read()
+        image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+
+        if len(image_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=message(language, "too_large")
+            )
 
         if not image_bytes:
             raise HTTPException(
