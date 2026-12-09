@@ -1,0 +1,66 @@
+# Builds the backend Docker image and deploys it to AWS Lambda.
+# Runs when backend files change on main, or by hand from the Actions tab.
+name: Deploy backend to AWS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "ocr-testing/parking_sign_v9_best.pt"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # lets GitHub sign in to AWS without stored passwords
+  contents: read
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: parkscan-backend
+  LAMBDA_FUNCTION: parkscan-backend
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Sign in to the image registry (ECR)
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:${GITHUB_SHA::7}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Update the Lambda function
+        env:
+          IMAGE: ${{ steps.image.outputs.uri }}
+        run: |
+          if aws lambda get-function --function-name "$LAMBDA_FUNCTION" > /dev/null 2>&1; then
+            aws lambda update-function-code --function-name "$LAMBDA_FUNCTION" --image-uri "$IMAGE" > /dev/null
+            aws lambda wait function-updated-v2 --function-name "$LAMBDA_FUNCTION"
+            echo "Lambda updated to $IMAGE"
+          else
+            echo "Lambda function not created yet. Image pushed: $IMAGE"
+          fi
