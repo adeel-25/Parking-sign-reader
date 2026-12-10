@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -54,11 +55,33 @@ model = YOLO(str(OCR_FOLDER / "parking_sign_v9_best.pt"))
 
 ocr = PaddleOCR(
     lang="en",
-    enable_mkldnn=False,
+    # MKLDNN crashes on Windows, but it is safe and much faster on Linux (AWS).
+    enable_mkldnn=(sys.platform != "win32"),
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
 )
+
+# Warm-up: the first run of each model is slow, so we do it at startup
+# instead of on the user's first scan.
+warmup_start = time.time()
+try:
+    warmup_image = np.full((240, 640, 3), 255, dtype=np.uint8)
+    cv2.putText(
+        warmup_image,
+        "NO PARKING 8AM-6PM",
+        (20, 140),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.5,
+        (0, 0, 0),
+        3,
+    )
+    model.predict(warmup_image, verbose=False)
+    ocr.predict(warmup_image)
+except Exception as e:
+    print("Warm-up failed:", e)
+elapsed = time.time() - warmup_start
+print(f"Warm-up done in {elapsed:.2f}s")
 
 ARROW_CLASSES = ["arrow_left", "arrow_right", "arrow_both"]
 
