@@ -66,7 +66,7 @@ ARROW_CLASSES = ["arrow_left", "arrow_right", "arrow_both"]
 # Abuse protection
 # ---------------------------------------------------------------
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024   # 10 MB per photo
-SCANS_PER_MINUTE = 10                 # per user (IP address)
+SCANS_PER_MINUTE = 30                 # per IP address (people on the same Wi-Fi share one IP)
 SCANS_PER_DAY = 300                   # total for this server per day
 
 GEMINI_MODEL = "gemini-3.1-flash-lite"

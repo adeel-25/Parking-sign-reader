@@ -28,7 +28,7 @@ import { translations, type LanguageCode } from '@/i18n/translations';
 const MAX_PHOTO_SIDE = 2000;
 
 // Give up after this long (the cloud server may need time to start up).
-const REQUEST_TIMEOUT_MS = 90000;
+const REQUEST_TIMEOUT_MS = 180000;
 import {
   getCachedCampusDirectory,
   loadCachedCampusDirectory,
