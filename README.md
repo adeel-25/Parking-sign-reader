@@ -6,6 +6,17 @@ Users capture or upload a photo of a parking sign or a campus room sign. The bac
 
 This project is being developed as part of our Computer Science capstone project at Brooklyn College.
 
+## Try It
+
+ParkScan is deployed and can be used on any phone without installing anything:
+
+**https://parking-sign-reader.netlify.app**
+
+- The web app is hosted on Netlify. The backend runs on AWS Lambda.
+- On iPhone or Android, the site can be added to the home screen to open like an app.
+- The same app also runs as a native mobile app through Expo Go (see [Installation and Setup](#installation-and-setup)).
+- The first scan after the backend has been idle can take longer while the models load.
+
 ## Project Features
 
 ### Parking Sign Reader
@@ -17,6 +28,7 @@ This project is being developed as part of our Computer Science capstone project
 - Match each detected arrow and symbol to the sign panel it belongs to.
 - Extract text from each detected sign panel using PaddleOCR.
 - Interpret each sign separately using Google Gemini, using the OCR text plus the arrows and symbols matched to that panel.
+- Show a **"Right now"** status for each sign based on the phone's current date and time: whether the restriction is in effect, when it ends or next starts, and the latest time to move a car on time-limited signs.
 - Display the number of detected signs, the AI explanation, and the extracted text.
 - Identify unclear or incomplete information instead of guessing missing restrictions.
 
@@ -24,6 +36,11 @@ This project is being developed as part of our Computer Science capstone project
 - Capture or upload a photo of a campus room or building sign.
 - Extract text from the full image using PaddleOCR.
 - Use Gemini to explain room numbers, building names, locations, directions, hours, and restrictions shown on the sign.
+
+### Campus Directory
+- Search Brooklyn College departments by name, room number, or building.
+- The directory is stored in a SQLite database on the backend and served by the `/campus-directory/search` endpoint.
+- The app downloads the directory and saves it on the device, so searches also work offline.
 
 ### Language Support
 - English and Spanish interface.
@@ -37,8 +54,7 @@ This project is being developed as part of our Computer Science capstone project
 - Individual scans can be deleted.
 
 ### Planned Features
-- Campus room lookup using a SQLite database of rooms, departments, and locations.
-- Reading explanations aloud using text-to-speech.
+- Reading explanations aloud using text-to-speech (in progress).
 - Additional accessibility improvements.
 
 ## Technologies Used
@@ -52,7 +68,10 @@ This project is being developed as part of our Computer Science capstone project
 | Text Recognition | PaddleOCR |
 | AI Interpretation | Google Gemini API |
 | Dataset Preparation | Roboflow |
-| Campus Database (Planned) | SQLite |
+| Campus Database | SQLite |
+| Backend Hosting | AWS Lambda (Docker container), Amazon ECR, Amazon EventBridge |
+| Web Hosting | Netlify |
+| Continuous Deployment | GitHub Actions |
 | Version Control | Git, GitHub |
 
 ## YOLO v9 Model
@@ -126,20 +145,39 @@ Arrow directions are reported relative to the photographed sign. They do not ide
 - Added the Settings screen with English and Spanish language selection.
 - Added the Scan History screen with saved scan details and deletion.
 
-**Current Status:** The full parking sign pipeline (YOLO v9 detection, arrow and symbol matching, PaddleOCR, and Gemini interpretation) and the campus sign pipeline (PaddleOCR and Gemini) are implemented and have been tested locally with the backend running on a computer and the Expo app running on a phone on the same network. English and Spanish language support and on-device scan history are implemented. The SQLite campus room database and text-to-speech have not been implemented yet.
+### 7. Real-Time Parking Status
+- Moved the time comparison out of Gemini into `backend/sign_time.py`, which calculates the status in code so the results are consistent and testable.
+- The app sends the phone's current date and time with each scan.
+- Handles day ranges, multiple day groups on one sign, overnight times, midnight and noon, "All Days", school days (Monday to Friday), `EXCEPT` days, time limits, commercial vehicle signs, and no-parking/no-standing signs.
+- Gemini includes the calculated status in its explanation without changing it.
+
+### 8. Campus Directory
+- Created a SQLite database of Brooklyn College departments, rooms, and buildings.
+- Added the `/campus-directory/search` endpoint and an offline cache in the app.
+
+### 9. Deployment and Performance
+- Added abuse protection: scan limits per network (30 per minute) and per server (300 per day), a 10 MB photo limit, image type checks, and Gemini retries with a basic fallback explanation when Gemini is unavailable.
+- Moved the backend URL into the `EXPO_PUBLIC_API_BASE_URL` setting instead of hard-coding it.
+- Packaged the backend as a Docker image and deployed it to AWS Lambda with a public function URL.
+- Added a GitHub Actions workflow that builds the image and updates Lambda on every push to `main` that changes the backend.
+- Deployed the web version of the app to Netlify, which rebuilds on every push to `main`.
+- Reduced waiting time: a schedule pings the backend every 5 minutes to keep it ready, the models are warmed up when a server starts, and the app waits up to 180 seconds. A typical scan went from about 46 seconds to about 10–20 seconds.
+
+**Current Status:** The full parking sign pipeline (YOLO v9 detection, arrow and symbol matching, PaddleOCR, and Gemini interpretation) and the campus sign pipeline (PaddleOCR and Gemini) are implemented, together with the real-time parking status, the SQLite campus directory, English and Spanish support, and on-device scan history. The app is deployed (web app on Netlify, backend on AWS Lambda) and has been tested on several phones, including live camera scans by other users. Text-to-speech is in progress.
 
 ## System Architecture
 
 ParkScan has two main parts:
 
-- **Mobile app (`frontend/`):** An Expo app that captures or selects photos, converts them to JPEG, and sends them to the backend together with the user's selected language. It displays the results and saves them to scan history on the device.
+- **Mobile app (`frontend/`):** An Expo app that captures or selects photos, converts them to JPEG, and sends them to the backend together with the user's selected language and the current time. It displays the results and saves them to scan history on the device. The same code runs as a native app (Expo Go) and as a web app.
 - **Backend (`backend/main.py`):** A FastAPI server that loads the YOLO v9 model, PaddleOCR, and the Gemini client once at startup, then processes each uploaded image.
 
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/` | GET | Health check. Returns `ParkScan backend is running`. |
-| `/analyze` | POST | Parking sign analysis. Form fields: `file` (image), `language` (`en` or `es`). |
+| `/analyze` | POST | Parking sign analysis. Form fields: `file` (image), `language` (`en` or `es`), `current_time` (the phone's date and time). |
 | `/analyze-campus` | POST | Campus sign analysis. Form fields: `file` (image), `language` (`en` or `es`). |
+| `/campus-directory/search` | GET | Campus directory search. Query parameter: `query` (empty returns the full directory). |
 
 ### Parking Sign Pipeline
 
@@ -148,18 +186,31 @@ ParkScan has two main parts:
 3. **Panel Matching:** Arrows and symbols are assigned to the panel that contains their center point.
 4. **Image Cropping:** Each detected panel is cropped, ordered from top to bottom.
 5. **OCR:** PaddleOCR extracts the text from each cropped panel.
-6. **AI Interpretation:** Gemini receives the text, arrows, and symbols for each panel and explains each sign separately in the selected language.
-7. **Results:** The app displays the sign count, explanation, extracted text, and warnings, and saves the scan to history.
+6. **Real-Time Status:** `sign_time.py` compares each sign's days and times with the phone's current time.
+7. **AI Interpretation:** Gemini receives the text, arrows, symbols, and calculated status for each panel and explains each sign separately in the selected language.
+8. **Results:** The app displays the sign count, explanation, extracted text, and warnings, and saves the scan to history.
 
 **Processing Pipeline:**
 
-Camera / Image Upload → YOLO v9 Detection (panels, arrows, symbols) → Arrow and Symbol Matching → Panel Cropping → PaddleOCR → Gemini AI → Results Display → Scan History
+Camera / Image Upload → YOLO v9 Detection (panels, arrows, symbols) → Arrow and Symbol Matching → Panel Cropping → PaddleOCR → Real-Time Status → Gemini AI → Results Display → Scan History
 
 ### Campus Sign Pipeline
 
 Camera / Image Upload → PaddleOCR (full image) → Gemini AI → Results Display → Scan History
 
 The parking-specific YOLO model is not used for campus signs.
+
+### Deployment
+
+| Part | Where it runs | How it updates |
+|---|---|---|
+| Web app | Netlify (`frontend/`, built with `npx expo export --platform web`) | Rebuilds automatically on every push to `main` |
+| Backend | AWS Lambda (us-east-2), Docker image stored in Amazon ECR | `.github/workflows/deploy-backend.yml` builds the image and updates Lambda on pushes to `main` that change the backend |
+| Keep-warm | Amazon EventBridge schedule | Pings the backend every 5 minutes |
+
+- The `Dockerfile` installs CPU-only PyTorch and the Python packages, downloads the PaddleOCR models during the build, and includes the AWS Lambda Web Adapter so the FastAPI server runs on Lambda unchanged.
+- The Gemini API key is stored as a Lambda environment variable and is never committed to the repository.
+- GitHub Actions signs in to AWS with a short-lived role (OpenID Connect), so no AWS keys are stored in GitHub.
 
 ## Testing and Evaluation
 
@@ -203,17 +254,27 @@ The repository is organized into the following main directories:
 
 - **frontend/** – React Native and Expo mobile application.
   - `src/app/` – Screens and navigation (Expo Router).
-  - `src/components/parking-scanner.tsx` – Parking and campus scanner screen, including the backend URL (`API_BASE_URL`).
+  - `src/config/api.ts` – Backend URL, read from `EXPO_PUBLIC_API_BASE_URL`.
+  - `src/components/parking-scanner.tsx` – Parking and campus scanner screen, including the campus directory search.
+  - `src/storage/campus-directory.ts` – Offline cache of the campus directory.
   - `src/components/scan-history-screen.tsx` and `src/storage/scan-history.ts` – Scan history.
   - `src/components/settings-screen.tsx` – Language settings.
   - `src/i18n/translations.ts` – English and Spanish interface text.
-- **backend/** – FastAPI backend (`main.py`) and Python dependencies (`requirements.txt`).
+- **backend/** – FastAPI backend.
+  - `main.py` – Endpoints, detection, OCR, Gemini, and abuse protection.
+  - `sign_time.py` – Real-time parking status calculation.
+  - `campus_directory.py`, `campus_directory.db`, `create_database.py`, `import_departments.py` – Campus directory database and search.
+  - `requirements.txt` – Python dependencies.
+- **Dockerfile** – Backend container image used for AWS Lambda.
+- **.github/workflows/deploy-backend.yml** – Builds and deploys the backend to AWS.
 - **ocr-testing/** – OCR experiments, YOLO testing scripts, and trained model weights (`parking_sign_v6_best.pt`, `parking_sign_v9_best.pt`).
 - **api-testing/** – Gemini API testing scripts and the `.env` file containing the Gemini API key (an `.env.example` template is provided).
 
 ## Installation and Setup
 
 These instructions are for running ParkScan locally for the first time on Windows. The backend runs on your computer, and the mobile app runs on your phone through Expo Go.
+
+> **Just want to work on the app?** You can skip steps 3–7 and point the app to the deployed backend instead (see step 8).
 
 > **Note:** These steps were written from the current project files. A full clean installation on a new machine has not been tested yet. If you run into a problem, please open an issue.
 
@@ -334,21 +395,21 @@ Find the network adapter you are currently using (usually **Wireless LAN adapter
 
 ### 8. Point the App to Your Backend
 
-Open `frontend/src/components/parking-scanner.tsx` and update `API_BASE_URL` near the top of the file with your IPv4 address. Keep port `8000`:
+Create a file named `.env.local` in the `frontend` folder with your computer's IPv4 address and port `8000`:
 
-```ts
-const API_BASE_URL = 'http://YOUR_IPV4_ADDRESS:8000';
+```
+EXPO_PUBLIC_API_BASE_URL=http://YOUR_IPV4_ADDRESS:8000
 ```
 
 For example:
 
-```ts
-const API_BASE_URL = 'http://192.168.1.25:8000';
+```
+EXPO_PUBLIC_API_BASE_URL=http://192.168.1.25:8000
 ```
 
-Both parking sign scanning (`/analyze`) and campus sign scanning (`/analyze-campus`) use this address.
+To use the deployed backend instead of running it on your computer, set the value to the AWS Lambda URL (ask a team member for it).
 
-> This is a local setting. Avoid committing your personal IP address unless your team has agreed on it.
+All endpoints use this address. `.env.local` is listed in `.gitignore`, so it stays on your computer. If no value is set, the app uses `http://localhost:8000`.
 
 ### 9. Install Frontend Dependencies
 
@@ -385,12 +446,12 @@ A QR code appears in the terminal.
 
 **The app shows "Unable to connect to the backend" or the analysis never finishes**
 - Make sure the backend terminal is still running and shows no errors.
-- Confirm that `API_BASE_URL` matches your computer's current IPv4 address and uses port `8000`.
+- Confirm that `EXPO_PUBLIC_API_BASE_URL` in `frontend/.env.local` matches your computer's current IPv4 address and uses port `8000`.
 - Make sure the computer and phone are on the same network. Guest or public Wi-Fi networks often block connections between devices.
 - Make sure the backend was started with `--host 0.0.0.0`.
 - Open `http://YOUR_IPV4_ADDRESS:8000` in the phone's browser. If it does not load, the problem is the network or firewall, not the app.
 - Windows Firewall may block incoming connections. When Windows asks, allow Python on **Private networks**, or add an inbound rule for TCP port `8000`. Also check that your Wi-Fi network is set to **Private** in Windows settings.
-- After changing `API_BASE_URL`, reload the app in Expo Go (shake the phone and tap **Reload**, or press `r` in the Expo terminal).
+- After changing `frontend/.env.local`, stop Expo and start it again with `npx expo start`, because the value is read when Expo starts.
 
 **The backend stops with `GEMINI_API_KEY is missing from api-testing/.env`**
 - Confirm that the file is named exactly `.env` (not `.env.txt`) and is in the `api-testing` folder.
@@ -416,25 +477,28 @@ A QR code appears in the terminal.
 - Arrow directions are relative to the photo and do not identify street boundaries or the direction of travel.
 - OCR may produce incomplete or incorrect text when signs are blurry or difficult to read.
 - AI-generated explanations depend on the accuracy of detection and extracted text and should not replace checking official posted parking restrictions.
-- Campus sign analysis relies on OCR and Gemini only. It does not yet look up rooms in a campus database.
-- Text-to-speech is not yet implemented.
+- Campus sign photo analysis relies on OCR and Gemini only. Room lookups use the separate campus directory search.
+- Text-to-speech is still in progress.
 - Scan history is stored only on the device and is not synced between devices.
-- The backend URL is hard-coded in the frontend and must be updated manually when the computer's IP address changes.
-- The backend currently runs locally and is not publicly deployed.
+- OCR is the slowest step on the cloud server (about 4 seconds per sign panel).
+- The first scan on a newly started server takes longer while the models load. This happens after a deployment or when several people scan at the same moment.
+- Scan limits are counted separately on each server, so the total daily limit grows when AWS starts more servers.
+- The backend's free AWS account is currently limited to 3 GB of memory, which also limits CPU speed.
+- iPhone users use the web app or Expo Go. Publishing to the App Store requires a paid Apple developer account.
 - A clean installation on a new machine has not been fully tested yet.
 
 ## Next Steps
 
-- Implement campus room identification using a SQLite database.
-- Add text-to-speech for reading explanations aloud.
+- Finish text-to-speech for reading explanations aloud.
+- Test PaddleOCR's lighter models to make scans faster.
 - Improve parking sign, arrow, and symbol detection accuracy, and add more symbol types.
 - Test the complete application with additional real-world NYC parking signs.
 - Continue improving handling of multiple signs and unclear restrictions.
 - Compare Gemini API interpretation with a local LLM approach.
-- Move the backend URL into a configuration setting instead of hard-coding it.
 - Test the installation steps on a clean machine.
 - Improve the user interface and accessibility.
-- Prepare the application for deployment and broader testing.
+- Build an installable Android app and publish to the app stores.
+- Store scan limits in a shared database so they apply across all servers.
 
 ## Project Team
 
