@@ -20,6 +20,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { File as ExpoFile } from 'expo-file-system';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
+import * as Speech from 'expo-speech';
+import { Feather } from '@expo/vector-icons';
 import { fetch as expoFetch } from 'expo/fetch';
 import Markdown from 'react-native-markdown-display';
 import { translations, type LanguageCode } from '@/i18n/translations';
@@ -63,6 +65,7 @@ export default function ParkingScanner({
   const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [language, setLanguage] = useState<LanguageCode>('en');
   const t = translations[language];
@@ -88,6 +91,68 @@ export default function ParkingScanner({
     loadLanguage();
   }, []);
 
+  // Stop speech when the analysis changes or the scanner closes.
+  useEffect(() => {
+    setIsSpeaking(false);
+
+    return () => {
+      if (mode === 'parking') {
+        void Speech.stop().catch((err) => {
+          console.error('Speech cleanup error:', err);
+        });
+      }
+    };
+  }, [analysis, mode]);
+
+  // Stop the current speech and reset playback state.
+  async function stopSpeaking() {
+    try {
+      await Speech.stop();
+    } catch (err) {
+      console.error('Unable to stop speech:', err);
+    } finally {
+      setIsSpeaking(false);
+    }
+  }
+
+  // Read the parking sign AI explanation aloud.
+  function speakExplanation() {
+    if (mode !== 'parking' || !analysis?.explanation?.trim()) {
+      return;
+    }
+
+    if (isSpeaking) {
+      void stopSpeaking();
+      return;
+    }
+
+    // Remove common Markdown formatting before reading.
+    const speechText = analysis.explanation
+      .replace(/[*#`_]/g, '')
+      .trim();
+
+    if (!speechText) return;
+
+    setIsSpeaking(true);
+
+    try {
+      Speech.speak(speechText, {
+        language: language === 'es' ? 'es-ES' : 'en-US',
+        pitch: 1.0,
+        rate: 0.9,
+        onDone: () => setIsSpeaking(false),
+        onStopped: () => setIsSpeaking(false),
+        onError: (err) => {
+          console.error('Speech playback error:', err);
+          setIsSpeaking(false);
+        },
+      });
+    } catch (err) {
+      console.error('Unable to start speech:', err);
+      setIsSpeaking(false);
+    }
+  }
+
   async function searchCampusDirectory() {
     const query = searchQuery.trim().toLowerCase();
     const requestId = ++searchRequestId.current;
@@ -109,12 +174,32 @@ export default function ParkingScanner({
 
       if (requestId !== searchRequestId.current) return;
 
-      const results = entries.filter(
-        (entry) =>
-          entry.department.toLowerCase().includes(query) ||
-          entry.room.toLowerCase().includes(query) ||
-          entry.building.toLowerCase().includes(query)
-      );
+      const results = entries
+        .filter(
+          (entry) =>
+            entry.department.toLowerCase().includes(query) ||
+            entry.room.toLowerCase().includes(query) ||
+            entry.building.toLowerCase().includes(query)
+        )
+        .sort((a, b) => {
+          const getRank = (entry: (typeof entries)[number]) => {
+            const department = entry.department.toLowerCase();
+            const room = entry.room.toLowerCase();
+            const building = entry.building.toLowerCase();
+
+            if (!query) return 0;
+            if (department === query || room === query || building === query) return 0;
+            if (department.startsWith(query)) return 1;
+            if (department.includes(query)) return 2;
+            if (room.startsWith(query) || building.startsWith(query)) return 3;
+            return 4;
+          };
+
+          return (
+            getRank(a) - getRank(b) ||
+            a.department.localeCompare(b.department)
+          );
+        });
 
       setSearchResults(results);
     } catch (err) {
@@ -432,17 +517,28 @@ export default function ParkingScanner({
     );
   }
 
+  // Use a fixed layout for the campus directory and scrolling for parking.
+  const ScreenContainer = mode === 'campus' ? View : ScrollView;
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar barStyle="light-content" />
 
-      <ScrollView
-        contentContainerStyle={styles.content}
-        showsVerticalScrollIndicator={false}
+      <ScreenContainer
+        {...(mode === 'campus'
+          ? { style: styles.campusContent }
+          : {
+            contentContainerStyle: styles.content,
+            showsVerticalScrollIndicator: false,
+          })}
       >
+
         <Pressable
           onPress={handleBack}
-          style={styles.backButton}
+          style={[
+            styles.backButton,
+            mode === 'campus' && styles.campusBackButton,
+          ]}
         >
           <Text style={styles.backText}>
             ← {t.backToHome}
@@ -451,7 +547,12 @@ export default function ParkingScanner({
 
         <Text style={styles.label}>PARKSCAN</Text>
 
-        <Text style={styles.title}>
+        <Text
+          style={[
+            styles.title,
+            mode === 'campus' && styles.campusTitle,
+          ]}
+        >
           {mode === 'campus'
             ? language === 'es'
               ? 'Directorio del campus'
@@ -459,7 +560,12 @@ export default function ParkingScanner({
             : t.parkingScanner}
         </Text>
 
-        <Text style={styles.subtitle}>
+        <Text
+          style={[
+            styles.subtitle,
+            mode === 'campus' && styles.campusSubtitle,
+          ]}
+        >
           {mode === 'campus'
             ? language === 'es'
               ? 'Encuentra departamentos de Brooklyn College por nombre, número de sala o edificio.'
@@ -468,7 +574,13 @@ export default function ParkingScanner({
         </Text>
 
         {mode === 'campus' && (
-          <View style={[styles.directoryCard, { marginTop: 12 }]}>
+          <View
+            style={[
+              styles.directoryCard,
+              styles.campusDirectoryCard,
+              { marginTop: 12 },
+            ]}
+          >
             <TextInput
               style={styles.directoryInput}
               placeholder={
@@ -512,26 +624,35 @@ export default function ParkingScanner({
                 </Text>
               )}
 
-            {searchResults.map((item, index) => (
-              <View
-                key={`${item.department}-${item.room}-${item.building}-${index}`}
-                style={styles.directoryResult}
-              >
-                <Text style={styles.directoryDepartment}>
-                  {item.department}
-                </Text>
+            <ScrollView
+              style={styles.campusResultsScroll}
+              contentContainerStyle={styles.campusResultsContent}
+              showsVerticalScrollIndicator={true}
+              keyboardShouldPersistTaps="never"
+              keyboardDismissMode="on-drag"
+            >
 
-                <Text style={styles.directoryDetail}>
-                  {language === 'es' ? 'Sala: ' : 'Room: '}
-                  {item.room}
-                </Text>
+              {searchResults.map((item, index) => (
+                <View
+                  key={`${item.department}-${item.room}-${item.building}-${index}`}
+                  style={styles.directoryResult}
+                >
+                  <Text style={styles.directoryDepartment}>
+                    {item.department}
+                  </Text>
 
-                <Text style={styles.directoryDetail}>
-                  {language === 'es' ? 'Edificio: ' : 'Building: '}
-                  {item.building}
-                </Text>
-              </View>
-            ))}
+                  <Text style={styles.directoryDetail}>
+                    {language === 'es' ? 'Sala: ' : 'Room: '}
+                    {item.room}
+                  </Text>
+
+                  <Text style={styles.directoryDetail}>
+                    {language === 'es' ? 'Edificio: ' : 'Building: '}
+                    {item.building}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
           </View>
         )}
 
@@ -673,6 +794,35 @@ export default function ParkingScanner({
                     {t.aiExplanation}
                   </Text>
 
+                  {mode === 'parking' && !!analysis.explanation?.trim() && (
+                    <Pressable
+                      style={[
+                        styles.speechButton,
+                        isSpeaking && styles.speechButtonActive,
+                      ]}
+                      onPress={speakExplanation}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        isSpeaking ? t.stopListening : t.listenExplanation
+                      }
+                    >
+                      <Feather
+                        name={isSpeaking ? 'square' : 'volume-2'}
+                        size={20}
+                        color={isSpeaking ? '#FF8F8F' : '#40D8FF'}
+                      />
+
+                      <Text
+                        style={[
+                          styles.speechButtonText,
+                          isSpeaking && styles.speechButtonTextActive,
+                        ]}
+                      >
+                        {isSpeaking ? t.stopListening : t.listenExplanation}
+                      </Text>
+                    </Pressable>
+                  )}
+
                   <Markdown
                     style={{
                       body: {
@@ -731,7 +881,7 @@ export default function ParkingScanner({
             )}
           </>
         )}
-      </ScrollView>
+      </ScreenContainer>
 
       <Modal
         visible={mode === 'parking' && previewPhoto !== null}
@@ -763,6 +913,44 @@ export default function ParkingScanner({
 }
 
 const styles = StyleSheet.create({
+
+  campusContent: {
+    flex: 1,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 12,
+  },
+
+  campusBackButton: {
+    marginBottom: 10,
+  },
+
+  campusTitle: {
+    marginTop: 6,
+    fontSize: 26,
+  },
+
+  campusSubtitle: {
+    marginTop: 6,
+    lineHeight: 20,
+  },
+
+  campusDirectoryCard: {
+    flex: 1,
+    padding: 12,
+    marginBottom: 0,
+    gap: 8,
+  },
+
+  campusResultsScroll: {
+    flex: 1,
+  },
+
+  campusResultsContent: {
+    gap: 8,
+    paddingBottom: 16,
+  },
+
   directoryCard: {
     backgroundColor: '#151F30',
     borderRadius: 16,
@@ -1019,6 +1207,37 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     letterSpacing: 1.2,
     marginBottom: 12,
+  },
+
+  speechButton: {
+    backgroundColor: '#153B55',
+    borderWidth: 1,
+    borderColor: '#40D8FF',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    marginBottom: 16,
+  },
+
+  speechButtonActive: {
+    backgroundColor: '#382B38',
+    borderColor: '#FF8F8F',
+  },
+
+  speechButtonText: {
+    color: '#40D8FF',
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+
+  speechButtonTextActive: {
+    color: '#FF8F8F',
   },
 
   signCount: {
